@@ -15,6 +15,7 @@ from playwright.sync_api import Page, sync_playwright
 from playwright_stealth import Stealth
 
 from common import config
+from common.browser import capture_and_upload_error
 from common.cookies import (
     _read_session_cookie_from_disk,
     _write_session_cookie_to_disk,
@@ -61,67 +62,74 @@ def login_and_get_context(is_headless: bool = config.HEADLESS):
     context = browser.new_context(no_viewport=config.NO_VIEWPORT, user_agent=config.USER_AGENT)
     page = context.new_page()
 
-    # 1. Cookie-based session reuse
-    cookie, expired = _read_session_cookie_from_disk()
-    if cookie and not expired:
-        page.goto(config.LINKEDIN_BASE_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
-        clean_cookie = {
-            "name": config.SESSION_COOKIE_NAME,
-            "value": cookie["value"],
-            "domain": cookie.get("domain", config.LINKEDIN_COOKIE_DOMAIN),
-            "path": cookie.get("path", "/"),
-            "secure": True,
-            "sameSite": "Lax",
-        }
-        if "expires" in cookie:
-            clean_cookie["expires"] = float(cookie["expires"])
-
-        context.add_cookies([clean_cookie])
-        page.goto(config.LINKEDIN_HOME_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
-
-        if _verify_login(page, config.LOGIN_DOM_TIMEOUT_MS):
-            print("[COOKIE] Login successful.", flush=True)
-            return playwright_instance, browser, context, page
-
-        print("[COOKIE] Session invalid. Falling back to credentials.", flush=True)
-
-    # 2. Credential login
-    email = config.env_str("EMAIL")
-    password = config.env_str("PASSWORD")
-    if not email or not password:
-        raise RuntimeError("Missing EMAIL or PASSWORD in the environment/.env file")
-
-    page.goto(config.LINKEDIN_LOGIN_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
-    LINKEDIN_UI.fill(page, "login_email_input", email)
-    LINKEDIN_UI.fill(page, "login_password_input", password)
-    LINKEDIN_UI.click(page, "login_sign_in_button")
-
     try:
-        page.wait_for_load_state("domcontentloaded")
-        _handle_challenge_if_present(page)
+        # 1. Cookie-based session reuse
+        cookie, expired = _read_session_cookie_from_disk()
+        if cookie and not expired:
+            page.goto(config.LINKEDIN_BASE_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
+            clean_cookie = {
+                "name": config.SESSION_COOKIE_NAME,
+                "value": cookie["value"],
+                "domain": cookie.get("domain", config.LINKEDIN_COOKIE_DOMAIN),
+                "path": cookie.get("path", "/"),
+                "secure": True,
+                "sameSite": "Lax",
+            }
+            if "expires" in cookie:
+                clean_cookie["expires"] = float(cookie["expires"])
+
+            context.add_cookies([clean_cookie])
+            page.goto(config.LINKEDIN_HOME_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
+
+            if _verify_login(page, config.LOGIN_DOM_TIMEOUT_MS):
+                print("[COOKIE] Login successful.", flush=True)
+                return playwright_instance, browser, context, page
+
+            print("[COOKIE] Session invalid. Falling back to credentials.", flush=True)
+
+        # 2. Credential login
+        email = config.env_str("EMAIL")
+        password = config.env_str("PASSWORD")
+        if not email or not password:
+            raise RuntimeError("Missing EMAIL or PASSWORD in the environment/.env file")
+
+        page.goto(config.LINKEDIN_LOGIN_URL, timeout=config.LOGIN_DOM_TIMEOUT_MS)
+        LINKEDIN_UI.fill(page, "login_email_input", email)
+        LINKEDIN_UI.fill(page, "login_password_input", password)
+        LINKEDIN_UI.click(page, "login_sign_in_button")
+
+        try:
+            page.wait_for_load_state("domcontentloaded")
+            _handle_challenge_if_present(page)
+        except Exception:
+            pass
+
+        try:
+            LINKEDIN_UI.wait_visible(
+                page,
+                "me_account_button",
+                timeout_ms=config.LOGIN_DOM_TIMEOUT_MS,
+                required=True,
+            )
+            print("[LOGIN] Success via credentials.", flush=True)
+
+            all_cookies = context.cookies()
+            session = next(
+                (item for item in all_cookies if item["name"] == config.SESSION_COOKIE_NAME),
+                None,
+            )
+            if session:
+                _write_session_cookie_to_disk(session)
+        except LocatorResolutionError as exc:
+            print(f"[LOGIN] Could not verify login via the account menu: {exc}", flush=True)
+
+        return playwright_instance, browser, context, page
     except Exception:
-        pass
-
-    try:
-        LINKEDIN_UI.wait_visible(
-            page,
-            "me_account_button",
-            timeout_ms=config.LOGIN_DOM_TIMEOUT_MS,
-            required=True,
-        )
-        print("[LOGIN] Success via credentials.", flush=True)
-
-        all_cookies = context.cookies()
-        session = next(
-            (item for item in all_cookies if item["name"] == config.SESSION_COOKIE_NAME),
-            None,
-        )
-        if session:
-            _write_session_cookie_to_disk(session)
-    except LocatorResolutionError as exc:
-        print(f"[LOGIN] Could not verify login via the account menu: {exc}", flush=True)
-
-    return playwright_instance, browser, context, page
+        try:
+            capture_and_upload_error(page, label="login_error")
+        except Exception:
+            pass
+        raise
 
 
 def main() -> int:
