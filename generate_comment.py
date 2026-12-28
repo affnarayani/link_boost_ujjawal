@@ -1,72 +1,32 @@
-"""Generate a LinkedIn comment for the target post using ChatGPT."""
+"""Generate a LinkedIn comment for the target post using Gemini 3.5 Flash Lite."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Optional
 
-from playwright.sync_api import Page
+from google import genai
+from google.genai import types
 
 from common import config
-from common.browser import (
-    capture_and_upload_error,
-    custom_random_wait,
-    read_json,
-    write_json,
-)
-from common.chatgpt import launch_chatgpt_session, teardown, verify_chatgpt_session
-from common.interact import CHATGPT_UI, LocatorResolutionError
+from common.browser import read_json, write_json
 
 
-def _wait_for_code_block(page: Page, attempts: int = 5, cycles: int = 15) -> Optional[str]:
-    """Poll the ChatGPT code block until the JSON payload stops growing."""
-    print("[STEP] Waiting for the generated JSON code block to complete...", flush=True)
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
-    locator = CHATGPT_UI.resolve(page, "chatgpt_response_code_block", timeout_ms=config.CHATGPT_RESPONSE_TIMEOUT_MS)
 
-    if locator is None:
-        print("[FALLBACK] Code block not found in the DOM; asking Gemini Vision to read it.", flush=True)
-        text = CHATGPT_UI.vision.read_text(page, CHATGPT_UI.describe("chatgpt_response_code_block"))
-        return text if text and text.strip().endswith("}") else None
-
-    json_content = None
-    for attempt in range(1, attempts + 1):
-        print(f"[STEP] Checking the code block (attempt {attempt}/{attempts})...", flush=True)
-
-        last_length = 0
-        for cycle in range(cycles):
-            custom_random_wait(15, 30)
-
-            try:
-                current_text = locator.first.inner_text().strip()
-            except Exception:
-                break
-
-            current_length = len(current_text)
-            print(
-                f"[STREAM INFO] Cycle {cycle + 1}: previous length = {last_length}, "
-                f"current length = {current_length}",
-                flush=True,
-            )
-
-            if current_length > 0 and current_length == last_length:
-                if current_text.endswith("}"):
-                    json_content = current_text
-                    print("[OK] Content generation is fully finished.", flush=True)
-                    break
-                print("[WARNING] Generation paused but the closing '}' is missing.", flush=True)
-
-            last_length = current_length
-
-        if json_content:
-            break
-
-        if attempt < attempts:
-            print("[WARNING] Code block not fully compiled yet. Waiting for the next window...", flush=True)
-            custom_random_wait(30, 60)
-
-    return json_content
+def load_env(path: str = ".env") -> None:
+    if not os.path.exists(path):
+        return
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip())
 
 
 BUILD_PROMPT = (
@@ -146,8 +106,50 @@ BUILD_PROMPT = (
 )
 
 
+def generate_comment_with_gemini(post_content: str, api_key: str) -> Optional[str]:
+    """Call Gemini 3.5 Flash Lite to generate a LinkedIn comment."""
+    client = genai.Client(api_key=api_key)
+    prompt = BUILD_PROMPT.format(post_content=post_content)
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(temperature=0.0),
+        )
+    except Exception as exc:
+        print(f"[ERROR] Gemini comment generation failed: {exc}", flush=True)
+        return None
+
+    text = getattr(response, "text", "") or ""
+    return _parse_gemini_comment(text)
+
+
+def _parse_gemini_comment(text: str) -> Optional[str]:
+    if not text:
+        return None
+    json_content = text.strip()
+    if json_content.startswith("```json"):
+        json_content = json_content.split("```json", 1)[1]
+    if json_content.endswith("```"):
+        json_content = json_content.rsplit("```", 1)[0]
+    try:
+        parsed = json.loads(json_content.strip())
+        comment = str(parsed.get("comment", "")).strip()
+        comment = comment.replace("\n", " ").replace("\r", "")
+        return comment or None
+    except (json.JSONDecodeError, ValueError, TypeError) as exc:
+        print(f"[ERROR] Comment JSON parse error: {exc}", flush=True)
+        return None
+
+
 def run() -> None:
     print("[START] Script started", flush=True)
+
+    load_env()
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        print("GEMINI_API_KEY not found in .env", flush=True)
+        sys.exit(0)
 
     # 1. Pipeline gate
     if not config.STATUS_FILE.exists():
@@ -184,75 +186,27 @@ def run() -> None:
         print(f"[ERROR] 'content' is empty in {config.POST_DATA_FILE.name}. Exiting...", flush=True)
         sys.exit(0)
 
-    playwright_cm = None
-    browser = None
-    page = None
+    generated_comment = generate_comment_with_gemini(post_content, api_key)
+    if not generated_comment:
+        print("[ERROR] No comment generated from Gemini. Exiting...", flush=True)
+        sys.exit(1)
+
     try:
-        playwright_cm, _playwright, browser, _context, page = launch_chatgpt_session()
-        custom_random_wait(30, 60)
-        verify_chatgpt_session(page)
+        print(f"[STEP] Appending the 'comment' key to {config.POST_DATA_FILE.name}...", flush=True)
+        post_data["comment"] = generated_comment
+        write_json(config.POST_DATA_FILE, post_data)
+        print(f"[OK] {config.POST_DATA_FILE.name} updated with the comment data.", flush=True)
 
-        print("[STEP] Locating the chat textbox...", flush=True)
-        CHATGPT_UI.click(page, "chatgpt_chat_input")
+        print(f"[STEP] Updating {config.STATUS_FILE.name}...", flush=True)
+        status_data["comment_generated"] = True
+        write_json(config.STATUS_FILE, status_data)
+        print(f"[OK] {config.STATUS_FILE.name} updated: comment_generated set to true.", flush=True)
 
-        prompt = BUILD_PROMPT.format(post_content=post_content)
-
-        print("[STEP] Entering the prompt into the textbox...", flush=True)
-        CHATGPT_UI.fill(page, "chatgpt_chat_input", prompt)
-        custom_random_wait(15, 30)
-
-        print("[STEP] Locating and clicking the send button...", flush=True)
-        CHATGPT_UI.click(page, "chatgpt_send_button")
-        custom_random_wait(30, 60)
-
-        json_content = _wait_for_code_block(page)
-
-        if not json_content:
-            print("[ERROR] No data fetched from ChatGPT. Exiting...", flush=True)
-            capture_and_upload_error(page)
-            sys.exit(1)
-
-        try:
-            print("[STEP] Parsing the content as JSON...", flush=True)
-            if json_content.startswith("```json"):
-                json_content = json_content.split("```json", 1)[1]
-            if json_content.endswith("```"):
-                json_content = json_content.rsplit("```", 1)[0]
-
-            parsed_json = json.loads(json_content.strip())
-            generated_comment_text = str(parsed_json.get("comment", "")).strip()
-            generated_comment_text = generated_comment_text.replace("\n", " ").replace("\r", "")
-
-            print(f"[STEP] Appending the 'comment' key to {config.POST_DATA_FILE.name}...", flush=True)
-            post_data["comment"] = generated_comment_text
-            write_json(config.POST_DATA_FILE, post_data)
-            print(f"[OK] {config.POST_DATA_FILE.name} updated with the comment data.", flush=True)
-
-            print(f"[STEP] Updating {config.STATUS_FILE.name}...", flush=True)
-            status_data["comment_generated"] = True
-            write_json(config.STATUS_FILE, status_data)
-            print(f"[OK] {config.STATUS_FILE.name} updated: comment_generated set to true.", flush=True)
-
-        except json.JSONDecodeError as exc:
-            print(f"[ERROR] Content JSON parse error: {exc}. Exiting...", flush=True)
-            capture_and_upload_error(page)
-            sys.exit(1)
-
-        print("[STEP] Performing a final wait before closure...", flush=True)
-        custom_random_wait(15, 30)
-
-    except SystemExit:
-        raise
-    except LocatorResolutionError as exc:
-        print(f"[ERROR] {exc}", flush=True)
-        capture_and_upload_error(page)
-        sys.exit(1)
     except Exception as exc:
-        print(f"[ERROR] {exc}", flush=True)
-        capture_and_upload_error(page)
+        print(f"[ERROR] Failed to save comment: {exc}. Exiting...", flush=True)
         sys.exit(1)
-    finally:
-        teardown(playwright_cm, browser)
+
+    print("[DONE] Comment generation completed.", flush=True)
 
 
 if __name__ == "__main__":
