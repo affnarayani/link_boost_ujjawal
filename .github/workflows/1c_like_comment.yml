@@ -77,11 +77,6 @@ jobs:
           echo "===== DETAILED STATUS ====="
           sudo netbird status -d
 
-      # 7. Set up Playwright Chromium browser and its system binaries
-      - name: Install Playwright and System Dependencies
-        run: |
-          python -m playwright install --with-deps chromium
-
       # 8. Run the core automation script (Clean Headless Execution)
       - name: Run LinkedIn Like and Comment Script
         env:

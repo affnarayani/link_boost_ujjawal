@@ -76,11 +76,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 7. Install the Playwright drivers and binaries
-      - name: Install Playwright Chromium and system dependencies
-        run: |
-          playwright install chromium --with-deps
-
       # 8. Execute the main posting script with injected secrets
       - name: Execute Automation Script
         env:
