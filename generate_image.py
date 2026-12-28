@@ -2,11 +2,12 @@
 
 Flow:
   1. Read the post title/keywords from ``post.json``.
-  2. Call the Bing image generation API with the built prompt.
-  3. On HTTP 400 (content policy rejection), rewrite the prompt with
-     Gemini 3.5 Flash Lite, track failed prompts in memory, and retry
-     up to 5 times.
-  4. On success, download the first image URL and save to ``image/image.png``.
+  2. Build the image prompt and enforce a strict 1800-character maximum.
+     If it exceeds the limit, rewrite via Gemini 3.5 Flash Lite until under 1800.
+  3. Call the Bing image generation API.
+  4. On HTTP 400 (content policy rejection), rewrite the prompt with Gemini
+     and retry until success (no fixed retry cap).
+  5. On success, download the first image URL and save to ``image/image.png``.
 """
 
 from __future__ import annotations
@@ -28,8 +29,10 @@ from common.browser import read_json, write_json
 
 
 BING_API_URL = "https://bing-works.onrender.com/generate"
-MAX_RETRIES = 5
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+MAX_PROMPT_CHARS = 1800
+TARGET_PROMPT_CHARS = 1500
 
 
 def load_env(path: str = ".env") -> None:
@@ -72,11 +75,13 @@ def rewrite_prompt_with_gemini(
     original_prompt: str,
     failed_prompts: list,
     api_key: str,
+    max_chars: int = MAX_PROMPT_CHARS,
+    target_chars: int = TARGET_PROMPT_CHARS,
 ) -> Optional[str]:
-    """Ask Gemini 3.5 Flash Lite to rewrite a policy-rejected prompt.
+    """Ask Gemini 3.5 Flash Lite to rewrite a prompt.
 
-    The failed prompts array is fed back as reference so Gemini knows
-    which prompts already failed and why.
+    If ``failed_prompts`` is non-empty, those are fed back as reference so Gemini
+    knows which prompts already failed (policy or character limit) and why.
     """
     client = genai.Client(api_key=api_key)
 
@@ -84,12 +89,13 @@ def rewrite_prompt_with_gemini(
 
     prompt = (
         "You are a prompt rewriting assistant for the Bing image generation API. "
-        "The user's original image prompt was rejected by Bing's content policy. "
-        "Rewrite it so it is Bing policy compliant while keeping the same visual intent. "
+        "Rewrite the user's image prompt so it is Bing policy compliant AND strictly "
+        f"under {max_chars} characters. Aim for approximately {target_chars} characters "
+        f"so there is a {max_chars - target_chars} character buffer. "
         "Return ONLY the rewritten prompt text, nothing else, no markdown, no quotes.\n\n"
         f"Original prompt: {original_prompt}\n\n"
-        f"Previously failed prompts (do NOT reuse these, they triggered policy violations):\n{failed_list}\n\n"
-        "Rewrite the prompt to be safe and policy compliant for Bing image generation:"
+        f"Previously failed prompts (do NOT reuse these, they triggered policy violations or exceeded the character limit):\n{failed_list}\n\n"
+        "Rewrite the prompt to be safe, policy compliant, and under the character limit:"
     )
 
     try:
@@ -103,6 +109,33 @@ def rewrite_prompt_with_gemini(
     except Exception as exc:
         print(f"[WARNING] Gemini prompt rewrite failed: {exc}", flush=True)
         return None
+
+
+def enforce_char_limit(prompt: str, api_key: str) -> str:
+    """Ensure ``prompt`` is at most ``MAX_PROMPT_CHARS`` characters.
+
+    Retries via Gemini until the limit is satisfied (no fixed cap).
+    """
+    failed_prompts: list = []
+    while len(prompt) > MAX_PROMPT_CHARS:
+        print(
+            f"[INFO] Prompt exceeds {MAX_PROMPT_CHARS} chars ({len(prompt)}). "
+            f"Rewriting via Gemini (target ~{TARGET_PROMPT_CHARS} chars)...",
+            flush=True,
+        )
+        failed_prompts.append(prompt)
+        rewritten = rewrite_prompt_with_gemini(
+            prompt, failed_prompts, api_key,
+            max_chars=MAX_PROMPT_CHARS,
+            target_chars=TARGET_PROMPT_CHARS,
+        )
+        if rewritten:
+            prompt = rewritten
+            print(f"[INFO] Rewritten prompt length: {len(prompt)} chars", flush=True)
+        else:
+            prompt = prompt[:MAX_PROMPT_CHARS]
+            print(f"[WARNING] Gemini rewrite failed; hard-truncated to {MAX_PROMPT_CHARS} chars", flush=True)
+    return prompt
 
 
 def download_image(image_url: str, dest: Path) -> bool:
@@ -202,13 +235,16 @@ def run() -> None:
     print(f"[OK] Post title: {post_title}", flush=True)
 
     prompt = build_prompt(post_title, post_keywords)
-    print(f"[STEP] Initial prompt: '{prompt}'", flush=True)
+    print(f"[STEP] Initial prompt length: {len(prompt)} chars", flush=True)
+
+    prompt = enforce_char_limit(prompt, gemini_key)
+    print(f"[OK] Final prompt length: {len(prompt)} chars (limit: {MAX_PROMPT_CHARS})", flush=True)
 
     failed_prompts: list = []
     image_url = None
 
-    for attempt in range(1, MAX_RETRIES + 1):
-        print(f"[STEP] Calling Bing image API... attempt {attempt}/{MAX_RETRIES}", flush=True)
+    while True:
+        print("[STEP] Calling Bing image API...", flush=True)
         status, body = call_bing_api(prompt, api_key)
         print(f"[API] Status: {status}", flush=True)
 
@@ -223,22 +259,29 @@ def run() -> None:
             if image_url:
                 break
             print("[WARNING] API returned 200 but no image URL found.", flush=True)
+            break
 
         if status == 400 and "content policy" in body.lower():
             print("[INFO] Prompt rejected for content policy. Rewriting with Gemini...", flush=True)
             failed_prompts.append(prompt)
-            rewritten = rewrite_prompt_with_gemini(prompt, failed_prompts, gemini_key)
+            rewritten = rewrite_prompt_with_gemini(
+                prompt, failed_prompts, gemini_key,
+                max_chars=MAX_PROMPT_CHARS,
+                target_chars=TARGET_PROMPT_CHARS,
+            )
             if rewritten:
-                print(f"[INFO] Rewritten prompt: '{rewritten}'", flush=True)
                 prompt = rewritten
+                prompt = enforce_char_limit(prompt, gemini_key)
+                print(f"[INFO] Rewritten prompt ({len(prompt)} chars): '{prompt[:100]}...'", flush=True)
             else:
                 print("[WARNING] Gemini could not rewrite the prompt.", flush=True)
+                break
         else:
             print(f"[WARNING] Unexpected API response: {status} {body[:200]}", flush=True)
             break
 
     if not image_url:
-        print("[ERROR] Failed to generate a policy-compliant image after retries.", flush=True)
+        print("[ERROR] Failed to generate a policy-compliant image.", flush=True)
         sys.exit(1)
 
     dest = config.IMAGE_FILE

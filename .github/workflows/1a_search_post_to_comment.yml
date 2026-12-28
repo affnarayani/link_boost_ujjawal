@@ -41,6 +41,19 @@ jobs:
       run: |
         git pull origin ${GITHUB_REF_NAME} --rebase
 
+    - name: Verify outgoing public IP
+      run: |
+        echo "===== CHECKING OUTGOING PUBLIC IP ====="
+        CURRENT_IP=$(curl -4 -fsS --connect-timeout 15 --max-time 30 https://api.ipify.org)
+        FIRST_OCTET=$(echo "$CURRENT_IP" | cut -d. -f1)
+        echo "Detected Public IP: ${FIRST_OCTET}.xx.xx.xx"
+
+    - name: Install Dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        playwright install chromium --with-deps
+
     - name: Connect to NetBird
       id: netbird
       uses: ankurk91/netbird-action@v2
@@ -60,19 +73,6 @@ jobs:
 
         echo "===== DETAILED STATUS ====="
         sudo netbird status -d
-
-    - name: Verify outgoing public IP
-      run: |
-        echo "===== CHECKING OUTGOING PUBLIC IP ====="
-        CURRENT_IP=$(curl -4 -fsS --connect-timeout 15 --max-time 30 https://api.ipify.org)
-        FIRST_OCTET=$(echo "$CURRENT_IP" | cut -d. -f1)
-        echo "Detected Public IP: ${FIRST_OCTET}.xx.xx.xx"
-
-    - name: Install Dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install -r requirements.txt
-        playwright install chromium --with-deps
 
     - name: Run Search Script
       env:

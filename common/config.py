@@ -127,7 +127,7 @@ CUSTOM_WAIT_MAX_SECONDS = float(_number("wait", "custom_max_seconds", 30.0))
 # Timeouts (milliseconds)
 # --------------------------------------------------------------------------
 DEFAULT_DOM_TIMEOUT_MS = int(_number("timeout_ms", "default_dom", 15_000))
-LOGIN_DOM_TIMEOUT_MS = int(_number("timeout_ms", "login_dom", 120_000))
+LOGIN_DOM_TIMEOUT_MS = max(int(_number("timeout_ms", "login_dom", 120_000)), 60_000)
 ACTION_TIMEOUT_MS = int(_number("timeout_ms", "action", 10_000))
 DOWNLOAD_TIMEOUT_MS = int(_number("timeout_ms", "download", 60_000))
 
