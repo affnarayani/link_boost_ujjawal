@@ -106,7 +106,6 @@ jobs:
         # Self-healing locators: persist recorded fixes and auto-corrected .txt fallbacks
         [ -f locators/changed_locators.json ] && git add locators/changed_locators.json
         [ -f locators/linkedin_locators.txt ] && git add locators/linkedin_locators.txt
-        [ -f locators/chatgpt_locators.txt ] && git add locators/chatgpt_locators.txt
         
         if git diff --staged --quiet; then
           echo "[INFO] No changes detected in pipeline state files. Skipping push."
